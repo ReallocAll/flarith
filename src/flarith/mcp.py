@@ -4,7 +4,6 @@ from __future__ import annotations
 from importlib.metadata import version
 
 import json
-import re
 import threading
 import time
 
@@ -16,12 +15,13 @@ from flarith.cache import (
     ProfileCache, ProfileInUseError, ProfileNotFoundError, ResourceLimitError,
 )
 from flarith.core import InvalidProfileError
-from flarith.download import DownloadError, download_https, spark_url
+from flarith.download import Downloaded, DownloadError, download_https, spark_url
+from flarith.upload import SHA256, UploadError, UploadStore
 
 mcp = FastMCP("Flarith", version=version("flarith"))
 cache = ProfileCache()
 _import_lock = threading.Lock()
-SHA256 = re.compile(r"[a-f0-9]{64}\Z")
+uploads = UploadStore()
 
 
 class OpenAIFile(BaseModel):
@@ -36,8 +36,31 @@ def _error(code: str) -> dict:
     result = {"ok": False, "error": {"code": code, "message": code.replace("_", " ").lower()}}
     if code == "PROFILE_NOT_FOUND":
         result["error"]["message"] = "The requested profile is not available."
-        result["error"]["recovery_methods"] = ["import_chatgpt_file", "open_profile"]
+        result["error"]["recovery_methods"] = ["import_chatgpt_file", "open_profile", "import_profile_chunk"]
     return result
+
+
+def _load_payload(result: Downloaded) -> dict:
+    before = set(cache.references())
+    started = time.perf_counter()
+    reference = cache.load(result.payload)
+    with cache.borrow(reference) as loaded:
+        profile = loaded.profile
+        response = {
+            "ok": True,
+            "profile_ref": reference,
+            "transport_sha256": result.transport_sha256,
+            "transport_bytes": len(result.payload),
+            "protobuf_bytes": len(loaded.raw),
+            "compressed": result.payload.startswith(b"\x1f\x8b"),
+            "threads": len(profile.threads),
+            "nodes": profile.node_count,
+            "time_windows": len(profile.message.time_windows),
+            "cache_hit": reference in before,
+            "download_ms": round(result.elapsed_ms, 2),
+            "load_ms": round((time.perf_counter() - started) * 1000, 2),
+        }
+    return response
 
 
 def _load_url(url: str, *, native: bool, expected_sha256: str | None = None) -> dict:
@@ -46,29 +69,11 @@ def _load_url(url: str, *, native: bool, expected_sha256: str | None = None) -> 
     if not _import_lock.acquire(blocking=False):
         return _error("RESOURCE_LIMIT")
     try:
+        uploads.expire()
         result = download_https(url, cache, native_file=native)
         if expected_sha256 is not None and result.transport_sha256 != expected_sha256:
             return _error("CONTENT_MISMATCH")
-        before = set(cache.references())
-        started = time.perf_counter()
-        reference = cache.load(result.payload)
-        with cache.borrow(reference) as loaded:
-            profile = loaded.profile
-            response = {
-                "ok": True,
-                "profile_ref": reference,
-                "transport_sha256": result.transport_sha256,
-                "transport_bytes": len(result.payload),
-                "protobuf_bytes": len(loaded.raw),
-                "compressed": result.payload.startswith(b"\x1f\x8b"),
-                "threads": len(profile.threads),
-                "nodes": profile.node_count,
-                "time_windows": len(profile.message.time_windows),
-                "cache_hit": reference in before,
-                "download_ms": round(result.elapsed_ms, 2),
-                "load_ms": round((time.perf_counter() - started) * 1000, 2),
-            }
-        return response
+        return _load_payload(result)
     except DownloadError as exc:
         return _error(exc.code)
     except ResourceLimitError:
@@ -90,6 +95,61 @@ def import_chatgpt_file(file: OpenAIFile, expected_sha256: str | None = None) ->
     if not file.file_id:
         return _error("INVALID_QUERY")
     return _load_url(file.download_url, native=True, expected_sha256=expected_sha256)
+
+
+@mcp.tool()
+def import_profile_chunk(data_base64: str, total_bytes: int, expected_sha256: str,
+                         offset: int = 0, upload_id: str | None = None) -> dict:
+    """Import raw/gzip Spark Profile bytes from any MCP client in Base64 chunks.
+
+    Encode each chunk separately (at most 1 MiB decoded). Send total_bytes and
+    lowercase SHA-256 of the original transport file with every chunk. First
+    call has offset=0 and no upload_id; continue using returned upload_id and
+    next_offset until complete=true with profile_ref. Upload expires after 300s
+    idle or an instance restart. No OpenAI attachment or URL is required.
+    """
+    if not _import_lock.acquire(blocking=False):
+        return _error("RESOURCE_LIMIT")
+    try:
+        result = uploads.append(cache, data_base64=data_base64,
+                                total_bytes=total_bytes, expected_sha256=expected_sha256,
+                                offset=offset, upload_id=upload_id)
+        if isinstance(result, dict):
+            return result
+        loaded = _load_payload(result)
+        loaded["transfer_ms"] = loaded.pop("download_ms")
+        return {**loaded, "complete": True}
+    except UploadError as exc:
+        err = _error(exc.code)
+        if exc.next_offset is not None:
+            err["next_offset"] = exc.next_offset
+        return err
+    except ResourceLimitError:
+        return _error("RESOURCE_LIMIT")
+    except (InvalidProfileError, ValueError):
+        return _error("PROFILE_UNSUPPORTED")
+    except (MemoryError, RecursionError):
+        return _error("RESOURCE_LIMIT")
+    except Exception:
+        return _error("SOURCE_UNAVAILABLE")
+    finally:
+        _import_lock.release()
+
+
+@mcp.tool()
+def abort_profile_upload(upload_id: str) -> dict:
+    """Discard an incomplete portable upload and immediately free its staging space."""
+    if not _import_lock.acquire(blocking=False):
+        return _error("RESOURCE_LIMIT")
+    try:
+        uploads.abort(upload_id)
+        return {"ok": True, "aborted": True}
+    except UploadError as exc:
+        return _error(exc.code)
+    except OSError:
+        return _error("SOURCE_UNAVAILABLE")
+    finally:
+        _import_lock.release()
 
 
 @mcp.tool()

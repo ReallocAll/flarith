@@ -2,7 +2,7 @@
 
 Flarith is a Spark Profile analysis MCP server for AI agents. Its deployment target is **Prefect Horizon**.
 
-It supports Spark IDs/URLs and ChatGPT native attachments (`openai/fileParams`), call-tree navigation, Self/Inclusive ranking, time-range comparisons, metrics, world entity distribution, and bounded Protobuf reads. Source attribution is not implemented.
+It supports Spark IDs/URLs, ChatGPT native attachments (`openai/fileParams`), and portable Base64 MCP file import, call-tree navigation, Self/Inclusive ranking, time-range comparisons, metrics, world entity distribution, and bounded Protobuf reads. Source attribution is not implemented.
 
 ## Deploy to Prefect Horizon
 
@@ -18,8 +18,40 @@ Horizon provides hosting and authentication. Flarith has no per-caller Profile i
 
 - `open_profile` accepts a ten-character Spark ID or an official `https://spark.lucko.me/<id>` URL, not arbitrary remote URLs.
 - `import_chatgpt_file` accepts a ChatGPT-authorized attachment via `openai/fileParams` and supports an optional transport `expected_sha256` check.
+- `import_profile_chunk` imports a local binary or gzip Profile through ordinary MCP JSON arguments (Muse, standard MCP clients, scripts). No ChatGPT attachment metadata or public upload URL is required.
 - The `profile_ref` is a SHA-256 identity of **decoded** Protobuf bytes, not a durable storage handle or authentication credential. `describe_profile` and `release_profile` operate on the current process's cache.
-- A restart, Horizon scale-to-zero event, eviction, or request routed to another instance may cause `PROFILE_NOT_FOUND`. Import again from the original attachment or Spark ID/URL; do not depend on cache persistence or instance affinity.
+- A restart, Horizon scale-to-zero event, eviction, or request routed to another instance may cause `PROFILE_NOT_FOUND`. Import again from the original file or Spark ID/URL; do not depend on cache persistence or instance affinity.
+
+### Portable file import (Muse and other MCP clients)
+
+Read the original file as bytes and compute its byte length and lowercase transport SHA-256. Split into chunks of at most 1 MiB (smaller if the client limits MCP payload size), Base64-encode **each chunk independently**, and call:
+
+```python
+import base64
+import hashlib
+
+raw = path.read_bytes()  # the authorized local Profile file
+common = {"total_bytes": len(raw), "expected_sha256": hashlib.sha256(raw).hexdigest()}
+upload_id = None
+offset = 0
+while offset < len(raw):
+    part = raw[offset:offset + 256 * 1024]
+    args = {**common, "offset": offset, "data_base64": base64.b64encode(part).decode("ascii")}
+    if upload_id is not None:
+        args["upload_id"] = upload_id
+    # invoke the authenticated standard MCP tool, using your client SDK
+    result = (await client.call_tool("import_profile_chunk", args)).data
+    if not result["ok"]:
+        raise RuntimeError(result["error"]["code"])
+    if result["complete"]:
+        profile_ref = result["profile_ref"]
+        break
+    upload_id, offset = result["upload_id"], result["next_offset"]
+```
+
+Use binary-safe local scripting or MCP SDK calls instead of copying file data manually into chat. The last chunk automatically verifies the complete SHA-256 and admits the Profile through the same decoding/cache limits as native imports. On `OFFSET_MISMATCH` retry with the returned `next_offset`. Incomplete transfers are staged in anonymous temporary files, expire after five minutes idle (reclaimed on the next import/abort call), and may be canceled with `abort_profile_upload(upload_id)`. A capped four concurrent uploads share the 128 MiB default transport staging limit. Upload IDs are random continuation capabilities; keep them private. Like the cache, staging is process-local and can be lost on restart/routing; start over if `UPLOAD_NOT_FOUND` is returned. Single chunk imports require no continuation ID.
+
+`read_raw` already provides portable Base64 output (fully decoded Protobuf) with `next_request` for pagination. The imported file's original compressed bytes are not retained.
 
 ## Analysis and interpretation
 

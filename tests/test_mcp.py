@@ -29,6 +29,8 @@ def sample() -> bytes:
 @pytest.fixture(autouse=True)
 def fresh_cache(monkeypatch):
     monkeypatch.setattr(server, "cache", ProfileCache(rss_reader=lambda: 25 * 1048576))
+    from flarith.upload import UploadStore
+    monkeypatch.setattr(server, "uploads", UploadStore())
 
 
 async def test_fileparams_metadata_and_mcp_roundtrip(monkeypatch):
@@ -73,7 +75,7 @@ async def test_fileparams_metadata_and_mcp_roundtrip(monkeypatch):
         absent = await client.call_tool("describe_profile", {"profile_ref": reference})
         assert absent.data["error"]["code"] == "PROFILE_NOT_FOUND"
         assert absent.data["error"]["recovery_methods"] == [
-            "import_chatgpt_file", "open_profile"
+            "import_chatgpt_file", "open_profile", "import_profile_chunk"
         ]
         recovered = await client.call_tool("import_chatgpt_file", {"file": FILE})
         assert recovered.data["profile_ref"] == reference
@@ -143,11 +145,32 @@ async def test_real_streamable_http_entrypoint():
 
             async with Client(f"http://127.0.0.1:{port}/mcp") as client:
                 definitions = {t.name: t for t in await client.list_tools()}
-                assert len(definitions) == 16
+                assert len(definitions) == 18
                 assert {"compare_time_ranges", "query_subtree_hotspots"} <= definitions.keys()
                 meta = definitions["import_chatgpt_file"].model_dump(by_alias=True)
                 assert (meta.get("_meta") or meta.get("meta"))["openai/fileParams"] == ["file"]
                 assert "query_entity_distribution" in definitions
+                portable = definitions["import_profile_chunk"].model_dump(by_alias=True)
+                assert "openai/fileParams" not in (portable.get("_meta") or portable.get("meta") or {})
+                assert "data_base64" in portable["inputSchema"]["required"]
+                raw = sample()
+                digest = hashlib.sha256(raw).hexdigest()
+                first = await client.call_tool("import_profile_chunk", {
+                    "data_base64": base64.b64encode(raw[:5]).decode(),
+                    "total_bytes": len(raw), "expected_sha256": digest,
+                })
+                assert first.data["ok"] and not first.data["complete"]
+                second = await client.call_tool("import_profile_chunk", {
+                    "data_base64": base64.b64encode(raw[5:]).decode(),
+                    "total_bytes": len(raw), "expected_sha256": digest,
+                    "upload_id": first.data["upload_id"],
+                    "offset": first.data["next_offset"],
+                })
+                assert second.data["complete"] and second.data["profile_ref"] == "sha256:" + digest
+                details = await client.call_tool("describe_profile", {
+                    "profile_ref": second.data["profile_ref"],
+                })
+                assert details.data["ok"] and details.data["threads"][0]["name"] == "main"
                 assert "fields" in definitions["read_fields"].input_schema["properties"]
                 result = await client.call_tool(
                     "open_profile", {"profile": "http://127.0.0.1/private"}
@@ -249,3 +272,108 @@ async def test_large_raw_page_mcp_roundtrip():
         rebuilt = (base64.b64decode(first["data_base64"])
                    + base64.b64decode(second["data_base64"]))
         assert rebuilt == raw
+
+
+async def test_portable_chunked_gzip_and_retry(monkeypatch):
+    import gzip
+    from flarith.upload import MAX_UPLOAD_CHUNK_BYTES
+
+    raw = sample()
+    payload = gzip.compress(raw)
+    digest = hashlib.sha256(payload).hexdigest()
+    common = {"total_bytes": len(payload), "expected_sha256": digest}
+
+    def part(start, end):
+        return base64.b64encode(payload[start:end]).decode()
+
+    async with Client(server.mcp) as client:
+        start = await client.call_tool("import_profile_chunk", {
+            **common, "data_base64": part(0, 7),
+        })
+        assert not start.is_error
+        upload = start.data
+        assert upload["ok"] and upload["next_offset"] == 7
+        assert upload["max_chunk_bytes"] == MAX_UPLOAD_CHUNK_BYTES
+
+        retry = await client.call_tool("import_profile_chunk", {
+            **common, "upload_id": upload["upload_id"], "data_base64": part(0, 7),
+        })
+        assert retry.data["error"]["code"] == "OFFSET_MISMATCH"
+        assert retry.data["next_offset"] == 7
+
+        invalid = await client.call_tool("import_profile_chunk", {
+            **common, "upload_id": upload["upload_id"], "offset": 7,
+            "data_base64": "???",
+        })
+        assert invalid.data["error"]["code"] == "INVALID_QUERY"
+
+        done = await client.call_tool("import_profile_chunk", {
+            **common, "upload_id": upload["upload_id"], "offset": 7,
+            "data_base64": part(7, None),
+        })
+        assert done.data["ok"] and done.data["complete"] and done.data["compressed"]
+        assert done.data["transport_sha256"] == digest
+        assert done.data["profile_ref"] == "sha256:" + hashlib.sha256(raw).hexdigest()
+        assert done.data["transport_bytes"] == len(payload)
+
+        same = await client.call_tool("import_profile_chunk", {
+            **common, "data_base64": part(0, None),
+        })
+        assert same.data["ok"] and same.data["cache_hit"]
+
+
+async def test_portable_upload_validation_and_abort():
+    from flarith.upload import MAX_UPLOAD_CHUNK_BASE64
+
+    raw = sample()
+    digest = hashlib.sha256(raw).hexdigest()
+    args = {"total_bytes": len(raw), "expected_sha256": digest,
+            "data_base64": base64.b64encode(raw).decode()}
+
+    async with Client(server.mcp) as client:
+        for updates, code in [
+            ({"expected_sha256": "f" * 64}, "CONTENT_MISMATCH"),
+            ({"expected_sha256": "bad"}, "INVALID_QUERY"),
+            ({"offset": 1}, "INVALID_QUERY"),
+            ({"total_bytes": 1}, "INVALID_QUERY"),
+            ({"total_bytes": 129 * 1024 * 1024}, "RESOURCE_LIMIT"),
+            ({"data_base64": "A" * (MAX_UPLOAD_CHUNK_BASE64 + 4)}, "RESOURCE_LIMIT"),
+            ({"upload_id": "0" * 64}, "UPLOAD_NOT_FOUND"),
+            ({"data_base64": ""}, "INVALID_QUERY"),
+        ]:
+            result = await client.call_tool("import_profile_chunk", {**args, **updates})
+            assert result.data["error"]["code"] == code
+
+        start = await client.call_tool("import_profile_chunk", {
+            **args, "data_base64": base64.b64encode(raw[:1]).decode(),
+        })
+        uid = start.data["upload_id"]
+        aborted = await client.call_tool("abort_profile_upload", {"upload_id": uid})
+        assert aborted.data["ok"] and aborted.data["aborted"]
+        gone = await client.call_tool("import_profile_chunk", {
+            **args, "upload_id": uid, "offset": 1,
+            "data_base64": base64.b64encode(raw[1:]).decode(),
+        })
+        assert gone.data["error"]["code"] == "UPLOAD_NOT_FOUND"
+        assert server.cache.references() == ()
+
+
+def test_upload_store_total_quota_and_expiry(monkeypatch):
+    from flarith.cache import Limits, ResourceLimitError
+    from flarith import upload
+
+    now = 100.0
+    monkeypatch.setattr(upload.time, "monotonic", lambda: now)
+    cache = ProfileCache(limits=Limits(max_input_mib=1), rss_reader=lambda: 1)
+    store = upload.UploadStore()
+    args = {"data_base64": "AA==", "total_bytes": 1024 * 1024,
+            "expected_sha256": "0" * 64}
+    first = store.append(cache, **args)
+    with pytest.raises(ResourceLimitError):
+        store.append(cache, **args)
+    now += upload.UPLOAD_TTL_SECONDS
+    second = store.append(cache, **args)
+    assert second["upload_id"] != first["upload_id"]
+    with pytest.raises(upload.UploadError, match="UPLOAD_NOT_FOUND"):
+        store.abort(first["upload_id"])
+    store.abort(second["upload_id"])
